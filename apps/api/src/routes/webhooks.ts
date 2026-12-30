@@ -10,6 +10,7 @@ import { isRealDefect, withGapChecks, gapKeysForSuite, GAP_CHECK_KEYS } from "@q
 import { getCheckBreakdown } from "../lib/runCheckBreakdown"
 import { nonGrowth99Checks } from "../lib/fullScanChecks"
 import { isSubtaskEvent } from "../lib/tedSubtaskEvent"
+import { chooseSite, type SiteChoice } from "../lib/preReleaseSite"
 import {
   logRunEvent,
   TriggerTracker,
@@ -458,6 +459,25 @@ async function resolveBetaSiteUrlFromTED(
   }
   console.log(`✅ Resolved beta site URL from TED client page: ${url}`)
   return { url, source: "TED client page (Beta site URL)" }
+}
+
+// Pre-release scans the beta site until the launch task is Completed, then the
+// live site; an empty beta is not scanned (see lib/preReleaseSite).
+async function resolvePreReleaseSiteFromTED(
+  clientId?: string | number | null,
+  asked?: string | null,
+): Promise<SiteChoice> {
+  const beta = await resolveBetaSiteUrlFromTED(clientId)
+  let launched = false
+  let liveUrl: string | null = null
+  if (clientId != null) {
+    const launchId = await resolveTaskIdByTemplateKeyFromTED(clientId, LAUNCH_TASK_TEMPLATE_KEY, LAUNCH_TASK_TITLE_RE)
+    const task: any = launchId ? await tedGetJson(`/api/tasks/${launchId}`, { label: `task ${launchId}` }) : null
+    launched = String(task?.status || "") === "Completed"
+    if (launched) liveUrl = await resolveReleasedUrl(clientId, launchId)
+    if (!liveUrl && (launched || asked === "live")) liveUrl = await resolveClientNotesSiteUrlFromTED(clientId)
+  }
+  return chooseSite({ launched, liveUrl, betaUrl: beta?.url || null, asked })
 }
 
 // Resolve the client's GitHub repo URL: the TED client page's "GitHub site URL"
@@ -1221,9 +1241,9 @@ webhookRouter.post("/ted", async (req: Request, res: Response) => {
           // the AI-FIX pass (which stalls when there's no repo, see aiFixRunJob),
           // NOT the scan. When no beta URL resolves the scan is CANCELLED (a
           // `failed` run is recorded + TED notified) — there is no demo fallback.
-          const betaResolved = await resolveBetaSiteUrlFromTED(task.clientId)
-          const tedSiteUrl: string | null = betaResolved?.url || null
-          const tedSiteSource: string | null = betaResolved?.source || null
+          const siteChoice = await resolvePreReleaseSiteFromTED(task.clientId, task.targetSite)
+          const tedSiteUrl: string | null = siteChoice.url
+          const tedSiteSource: string | null = siteChoice.source || null
           if (!tedSiteUrl)
             console.log(
               `ℹ️ pre-release: no Beta site URL on the TED client page → scan will be cancelled.`,
@@ -1482,16 +1502,16 @@ webhookRouter.post("/ted", async (req: Request, res: Response) => {
                 tedSubtaskMap: preReleaseSubtaskMap,
                 tedTaskId: preReleaseTaskId ? String(preReleaseTaskId) : null,
                 createdBy: runCreatorId,
-                reason: NO_BETA_URL_REASON,
+                reason: siteChoice.reason || NO_BETA_URL_REASON,
                 deviceMatrix: ["desktop", "mobile"],
               })
-              await tr.fail("url.missing", NO_BETA_URL_REASON, FIX_NO_BETA_URL, abortedRunId)
+              await tr.fail("url.missing", siteChoice.reason || NO_BETA_URL_REASON, FIX_NO_BETA_URL, abortedRunId)
               console.log(
                 `🛑 Pre-release scan cancelled for "${project.name}" — no beta site URL.`,
               )
             } else {
             // Provenance for the scan-start comment: which URL + where from.
-            scanStartNote = `\n\nScanning beta site ${tedSiteUrl} (beta site URL obtained from ${tedSiteSource}).`
+            scanStartNote = `\n\nScanning ${tedSiteUrl} (${tedSiteSource}).`
             await tr.step("url.found", "ok", `Site URL: ${tedSiteUrl} (from ${tedSiteSource})`, {
               url: tedSiteUrl,
               source: tedSiteSource,
@@ -2390,9 +2410,12 @@ async function handleAgentRunRequested(
         ? "TED client page Website URL"
         : ""
   } else {
-    const beta = await resolveBetaSiteUrlFromTED(clientId)
-    siteUrl = beta?.url || null
-    siteSource = beta?.source || ""
+    const chosen =
+      runType === "pre_release"
+        ? await resolvePreReleaseSiteFromTED(clientId)
+        : await resolveBetaSiteUrlFromTED(clientId)
+    siteUrl = chosen?.url || null
+    siteSource = chosen?.source || ""
   }
 
   const runCreatorId = await resolveRunCreatorId(assigneeName, project.org_id)

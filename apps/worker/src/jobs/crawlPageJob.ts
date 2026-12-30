@@ -83,6 +83,7 @@ import { persistRunReport } from "../lib/runReport"
 import type { ThemeType } from "../lib/themeType"
 import pLimit from "p-limit"
 import { gotoResilient, looksBlocked, newRealContext } from "../lib/browserContext"
+import { pageEvidence } from "../lib/pageEvidence"
 import { markActivity } from "../lib/workerHealth"
 import pino from "pino"
 
@@ -494,6 +495,8 @@ export async function processCrawlPageJob(job: Job) {
     // The timer can fire before anything awaits the deadline.
     deadline.catch(() => {})
 
+    let evidence = pageEvidence(null, "")
+
     try {
       if (!isOnlyFastScanChecks) {
         // Real UA + tolerant TLS: a bare context sends "HeadlessChrome", which
@@ -551,6 +554,12 @@ export async function processCrawlPageJob(job: Job) {
           return
         }
         await updateProgress(15, "Website loaded, initializing checks...")
+
+        // Taken before any check resizes or clicks the page; uploaded only if something fails.
+        evidence = pageEvidence(
+          await page.screenshot({ type: "jpeg", quality: 55 }).catch(() => null),
+          `${runId}/page_${pageId}.jpg`,
+        )
 
         // Check for forms on page
         try {
@@ -1419,7 +1428,7 @@ export async function processCrawlPageJob(job: Job) {
             // attempt; the retry writes its own findings.
             if (timedOut) return
             if (results && results.length > 0) {
-              const findingsToInsert = results.map((f) => ({
+              const findingsToInsert = (await evidence(results)).map((f) => ({
                 ...f,
                 page_id: pageId,
                 run_id: runId,

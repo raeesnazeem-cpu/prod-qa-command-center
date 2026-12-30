@@ -1,6 +1,8 @@
 import { Page as PlaywrightPage } from 'playwright';
 import { Finding } from '@qacc/shared';
 import { looksBlocked } from '../lib/browserContext';
+import { isKnownTerm } from '../lib/spellingTerms';
+import { aiRealMistakes } from '../lib/spellingAi';
 
 // Work caps so a giant page (endless feed, 50k-node product grid) can't stall
 // the shared-page lane: elements inspected, and text collected.
@@ -206,7 +208,7 @@ export async function checkSpelling(page: PlaywrightPage, pageRecord: any): Prom
       if (word[0] === word[0].toUpperCase()) continue;
 
       // Rule: skip words in custom allowlist
-      if (allowlistSet.has(word.toLowerCase())) continue;
+      if (allowlistSet.has(word.toLowerCase()) || isKnownTerm(word)) continue;
 
       // Correctness is judged on the WHOLE token (contractions, possessives and
       // hyphenated compounds kept intact) — not on punctuation-split fragments.
@@ -234,5 +236,10 @@ export async function checkSpelling(page: PlaywrightPage, pageRecord: any): Prom
     }
   }
 
-  return findings;
+  // Second opinion on what the dictionary could not place; keeps all if the AI is down.
+  const word = (f: Finding) => f.title.replace(/^Misspelled: /, '');
+  const mistakes = await aiRealMistakes(
+    findings.map((f) => ({ word: word(f), context: String(f.context_text || '') })),
+  );
+  return mistakes ? findings.filter((f) => mistakes.has(word(f).toLowerCase())) : findings;
 }
